@@ -29,6 +29,8 @@ private func brightnessKeyEventCallback(
 @MainActor
 final class BrightnessKeyService: @unchecked Sendable {
     static let shared = BrightnessKeyService()
+    /// Posted when stepping up on the Combined luminance scale lands on the matched-ceiling notch (100).
+    static let combinedNotchHit = Notification.Name("crisp.combinedNotchHit")
     private init() {}
 
     // MARK: - Private State
@@ -281,11 +283,12 @@ final class BrightnessKeyService: @unchecked Sendable {
         // event at all (issue #69).
         if type.rawValue == CGEventType.keyDown.rawValue {
             let kc = event.getIntegerValueField(.keyboardEventKeycode)
+            let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
             switch kc {
             case 144, 113:
-                return routeBrightnessPress(up: true, event: event)
+                return routeBrightnessPress(up: true, isRepeat: isRepeat, event: event)
             case 145, 107:
-                return routeBrightnessPress(up: false, event: event)
+                return routeBrightnessPress(up: false, isRepeat: isRepeat, event: event)
             default:
                 return Unmanaged.passUnretained(event)
             }
@@ -304,12 +307,20 @@ final class BrightnessKeyService: @unchecked Sendable {
         let data1 = nsEvent.data1
         let keyCode = (data1 >> 16) & 0xFF
         let isKeyDown = (data1 & 0x0100) == 0   // bit 8 clear → key down
+        let isRepeat = (data1 & 0x0001) != 0    // bit 0 set → auto-repeat while held
 
         switch keyCode {
         case Self.nxKeytypeBrightnessUp, Self.nxKeytypeBrightnessDown:
             // For key-up events always pass through, only consume key-down on external displays.
-            guard isKeyDown else { return Unmanaged.passUnretained(event) }
-            return routeBrightnessPress(up: keyCode == Self.nxKeytypeBrightnessUp, event: event)
+            guard isKeyDown else {
+                MainActor.assumeIsolated { self.holdCrossedNotch = false }
+                return Unmanaged.passUnretained(event)
+            }
+            return routeBrightnessPress(
+                up: keyCode == Self.nxKeytypeBrightnessUp,
+                isRepeat: isRepeat,
+                event: event
+            )
         case Self.nxKeytypeSoundUp, Self.nxKeytypeSoundDown, Self.nxKeytypeMute:
             guard isKeyDown else { return Unmanaged.passUnretained(event) }
             return routeVolumePress(keyCode: keyCode, event: event)
@@ -321,7 +332,11 @@ final class BrightnessKeyService: @unchecked Sendable {
     /// Shared routing for a brightness key-down, from both the media-key and the
     /// raw-keyDown path. Returns nil to consume when we adjusted a display
     /// ourselves, or a pass-through of `event` otherwise.
-    nonisolated private func routeBrightnessPress(up: Bool, event: CGEvent) -> Unmanaged<CGEvent>? {
+    nonisolated private func routeBrightnessPress(
+        up: Bool,
+        isRepeat: Bool = false,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
         let fine = event.flags.contains([.maskAlternate, .maskShift])
         // Explicit targets (allDisplays/selected) win; only underCursor (or a
         // selected set with nothing attached) falls through below. The tap
@@ -329,7 +344,9 @@ final class BrightnessKeyService: @unchecked Sendable {
         let hasExplicitTargets = MainActor.assumeIsolated { self.explicitTargets() != nil }
         if hasExplicitTargets {
             Task { @MainActor in
-                if let targets = self.explicitTargets() { self.adjustDisplays(targets, up: up, fine: fine) }
+                if let targets = self.explicitTargets() {
+                    self.adjustDisplays(targets, up: up, fine: fine, isRepeat: isRepeat)
+                }
             }
             // Consume: we adjust every target (built-in included) ourselves, so
             // macOS must not also bump the built-in on top.
@@ -361,7 +378,7 @@ final class BrightnessKeyService: @unchecked Sendable {
         Task { @MainActor in
             let displays = DisplayManagerAccessor.shared.displays
             guard let display = displays.first(where: { $0.displayID == displayID }) else { return }
-            self.adjustDisplays([display], up: up, fine: fine)
+            self.adjustDisplays([display], up: up, fine: fine, isRepeat: isRepeat)
         }
 
         // Return nil to consume (suppress) the event so macOS doesn't also adjust built-in brightness.
@@ -475,13 +492,39 @@ final class BrightnessKeyService: @unchecked Sendable {
         }
     }
 
+    private struct CombinedKeyHoldState {
+        var value: Double
+        var expiresAt: DispatchTime
+        var displayIDs: [CGDirectDisplayID]
+        var hudLevels: [CGDirectDisplayID: Double]
+    }
+
+    /// Tracks the latest target while stepping multiple displays on the shared
+    /// luminance scale so rapid key repeats advance stop-by-stop instead of
+    /// re-reading a mid-fade brightness value.
+    private var inFlightCombined: CombinedKeyHoldState?
+    /// Whether the current physical Brightness Up hold started at/above the notch
+    /// and is therefore cleared to continue climbing past 100.
+    private var holdCrossedNotch = false
+
     /// Moves each display to its next stop through BrightnessService's smooth
     /// fade, and shows the HUD. Backs every key mode and the shortcuts; `fine`
     /// is the quarter step Option+Shift asks for (a shortcut always moves a
     /// whole stop).
     @MainActor
-    private func adjustDisplays(_ displays: [DisplayInfo], up: Bool, fine: Bool = false) {
+    private func adjustDisplays(
+        _ displays: [DisplayInfo],
+        up: Bool,
+        fine: Bool = false,
+        isRepeat: Bool = false
+    ) {
         let screens = NSScreen.screens
+        if displays.count > 1, SettingsService.shared.matchBrightnessByLuminance {
+            adjustDisplaysCombined(displays, screens: screens, up: up, fine: fine, isRepeat: isRepeat)
+            return
+        }
+        inFlightCombined = nil
+        holdCrossedNotch = false
         for display in displays {
             // Step from the fade's target while one is running, not from the value
             // it is passing through, or a held key never gets past the first stop.
@@ -495,6 +538,87 @@ final class BrightnessKeyService: @unchecked Sendable {
                 BrightnessHUDService.shared.show(brightness: newBrightness / display.maxBrightness * 100.0, on: screen)
             }
         }
+    }
+
+    @MainActor
+    private func adjustDisplaysCombined(
+        _ displays: [DisplayInfo],
+        screens: [NSScreen],
+        up: Bool,
+        fine: Bool,
+        isRepeat: Bool
+    ) {
+        let service = BrightnessService.shared
+        let scale = service.combinedScale(for: displays, matchByLuminance: true)
+        let ids = displays.map(\.displayID)
+        let now = DispatchTime.now()
+        let cached = (inFlightCombined?.displayIDs == ids && now < (inFlightCombined?.expiresAt ?? now))
+            ? inFlightCombined
+            : nil
+        let from = cached?.value ?? service.combinedControlValue(for: displays, scale: scale)
+
+        let step = scale.nextKeyTarget(
+            from: from,
+            up: up,
+            fine: fine,
+            isRepeat: isRepeat,
+            crossedNotchOnHold: holdCrossedNotch
+        )
+        holdCrossedNotch = step.crossedNotch
+
+        // Still holding Brightness Up after hitting the notch: keep the HUD up at the
+        // matched ceiling without re-applying unchanged brightness or re-bouncing.
+        if isRepeat, !step.hitNotch, abs(step.target - from) < 0.001 {
+            let hudLevels = cached?.hudLevels ?? [:]
+            inFlightCombined = CombinedKeyHoldState(
+                value: step.target,
+                expiresAt: now + 0.35,
+                displayIDs: ids,
+                hudLevels: hudLevels
+            )
+            for display in displays {
+                let displayID = display.displayID
+                let displayMax = max(100.0, display.maxBrightness)
+                let level = hudLevels[displayID] ?? (display.brightness / displayMax * 100.0)
+                if let screen = screens.first(where: {
+                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
+                }) {
+                    BrightnessHUDService.shared.show(brightness: level, bounce: false, on: screen)
+                }
+            }
+            return
+        }
+
+        if step.hitNotch {
+            NotificationCenter.default.post(name: Self.combinedNotchHit, object: nil)
+        }
+
+        var hudLevels: [CGDirectDisplayID: Double] = [:]
+        for display in displays {
+            let displayID = display.displayID
+            let displayMax = max(100.0, display.maxBrightness)
+            let hudLevel = service.applyCombinedSmooth(step.target, to: display, scale: scale) { [weak self] settled in
+                let settledLevel = settled / displayMax * 100.0
+                self?.inFlightCombined?.hudLevels[displayID] = settledLevel
+                guard #available(macOS 26.0, *),
+                      let liveScreen = NSScreen.screens.first(where: {
+                          ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
+                      }) else { return }
+                BrightnessHUDService.shared.show(brightness: settledLevel, on: liveScreen)
+            }
+            hudLevels[displayID] = hudLevel
+            if let screen = screens.first(where: {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
+            }) {
+                BrightnessHUDService.shared.show(brightness: hudLevel, bounce: step.hitNotch, on: screen)
+            }
+        }
+        inFlightCombined = CombinedKeyHoldState(
+            value: step.target,
+            expiresAt: now + 0.35,
+            displayIDs: ids,
+            hudLevels: hudLevels
+        )
     }
 }
 

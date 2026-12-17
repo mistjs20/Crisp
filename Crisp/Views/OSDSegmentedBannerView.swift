@@ -6,6 +6,8 @@ import SwiftUI
 @available(macOS 26.0, *)
 struct OSDSegmentedBannerView: View {
     @ObservedObject var model: OSDBannerModel
+    @State private var notchNudge: CGFloat = 0
+    @State private var notchBounceTask: Task<Void, Never>?
 
     /// Where the glyph's box and the bar start, from the capsule's left edge.
     private static let glyphLeading: CGFloat = 16.25
@@ -41,10 +43,24 @@ struct OSDSegmentedBannerView: View {
                 .frame(width: Self.barLeading, alignment: .leading)
             bar
                 .frame(width: OSDSegmentedLevel.barLength)
+                .offset(x: notchNudge)
             Spacer(minLength: 0)
         }
         .offset(y: Self.rowOffset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .onChange(of: model.notchBounce) { _, _ in
+            notchBounceTask?.cancel()
+            withAnimation(.spring(response: 0.12, dampingFraction: 0.55)) {
+                notchNudge = 3.5
+            }
+            notchBounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.48)) {
+                    notchNudge = 0
+                }
+            }
+        }
     }
 
     private var kind: OSDSegmentedLevel.Kind { model.image.segmentedKind }

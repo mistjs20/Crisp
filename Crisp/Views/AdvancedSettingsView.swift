@@ -77,13 +77,19 @@ struct AdvancedGeneralTab: View {
                     }
                 }
                 Toggle("Show Combined Brightness", isOn: $settings.showCombinedBrightness)
-                if (settings.showCombinedBrightness || autoBrightness.isEnabled) && physicalDisplays.count > 1 {
+                if (settings.showCombinedBrightness
+                    || autoBrightness.isEnabled
+                    || settings.brightnessKeyTarget != .underCursor)
+                    && physicalDisplays.count > 1 {
                     CenteredToggle(title: "Match brightness by luminance",
                                    detail: Text("Matched by each display's rated nits"),
                                    isOn: $settings.matchBrightnessByLuminance)
                 }
                 if settings.matchBrightnessByLuminance
-                    && (settings.showCombinedBrightness || autoBrightness.isEnabled) && hasBuiltinAndExternal {
+                    && (settings.showCombinedBrightness
+                        || autoBrightness.isEnabled
+                        || settings.brightnessKeyTarget != .underCursor)
+                    && hasBuiltinAndExternal {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(alignment: .firstTextBaseline) {
                             Text("Absolute brightness ratio")

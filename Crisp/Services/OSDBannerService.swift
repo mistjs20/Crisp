@@ -129,7 +129,7 @@ final class OSDBannerService {
     /// Shows (or refreshes) the banner on `screen`. `level` is 0...100 as the
     /// key paths pass it: for brightness a percentage of the display's extended
     /// maximum, for volume the DDC volume itself.
-    func show(level: Double, image: OSDImage, on screen: NSScreen) {
+    func show(level: Double, image: OSDImage, bounce: Bool = false, on screen: NSScreen) {
         guard let displayID = Self.displayID(of: screen) else { return }
         prunePanels()
         dropPanelsIfTransparencyChanged()
@@ -152,12 +152,18 @@ final class OSDBannerService {
             } else {
                 panel.model.level = newLevel
             }
-            if OSDSegmentedLevel.bounces(wasUp: wasUp, from: old, oldLevel, to: new, newLevel) {
+            if bounce || OSDSegmentedLevel.bounces(wasUp: wasUp, from: old, oldLevel, to: new, newLevel) {
                 panel.model.bounce += 1
+            }
+            if bounce {
+                panel.model.notchBounce += 1
             }
         } else {
             panel.model.image = image
             panel.model.level = newLevel
+            if bounce {
+                panel.model.notchBounce += 1
+            }
         }
         // Re-wired on every show: the display is the panel's own, but what it
         // is showing is not (brightness one press, volume the next).

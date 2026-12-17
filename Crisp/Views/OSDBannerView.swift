@@ -14,6 +14,9 @@ final class OSDBannerModel: ObservableObject {
     @Published var hovering = false
     /// Counts the glyph's bounces on macOS 27.2, see OSDSegmentedLevel.bounces.
     @Published var bounce = 0
+    /// Incremented when keyboard brightness hits the Combined notch ceiling to play
+    /// a subtle horizontal spring nudge on the OSD bar.
+    @Published var notchBounce = 0
     /// Takes a level the pointer set on the track, 0...1 of the same scale the
     /// banner shows. Set by OSDBannerService for the display in question.
     var slide: ((Double) -> Void)?
@@ -34,6 +37,8 @@ struct OSDBannerView: View {
     }
 
     @ObservedObject var model: OSDBannerModel
+    @State private var notchNudge: CGFloat = 0
+    @State private var notchBounceTask: Task<Void, Never>?
 
     var body: some View {
         if OSDBannerService.drawsSegmentedCapsule {
@@ -64,6 +69,7 @@ struct OSDBannerView: View {
                     .font(.system(size: 13))
                     .foregroundStyle(.white)
                 track
+                    .offset(x: notchNudge)
                 Image(systemName: trailingSymbol)
                     .font(.system(size: 13))
                     .foregroundStyle(.white)
@@ -75,6 +81,19 @@ struct OSDBannerView: View {
         .padding(.top, 10)
         .padding(.bottom, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: model.notchBounce) { _, _ in
+            notchBounceTask?.cancel()
+            withAnimation(.spring(response: 0.12, dampingFraction: 0.55)) {
+                notchNudge = 3.5
+            }
+            notchBounceTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.48)) {
+                    notchNudge = 0
+                }
+            }
+        }
     }
 
     private var track: some View {

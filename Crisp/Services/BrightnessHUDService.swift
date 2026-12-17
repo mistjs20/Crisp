@@ -54,20 +54,21 @@ final class BrightnessHUDService: @unchecked Sendable {
     /// Shows the brightness OSD on the specified display.
     /// - Parameters:
     ///   - brightness: Brightness level 0–100
+    ///   - bounce: When true, triggers a subtle bounce cue (e.g. reaching the Combined notch)
     ///   - screen: The NSScreen on which the OSD should appear
-    func show(brightness: Double, on screen: NSScreen) {
-        show(level: brightness, image: .brightness, on: screen)
+    func show(brightness: Double, bounce: Bool = false, on screen: NSScreen) {
+        show(level: brightness, image: .brightness, bounce: bounce, on: screen)
     }
 
     /// Shows the OSD with the given glyph (brightness, volume,
     /// mute) and a 0–100 level bar on the specified display.
-    func show(level: Double, image: OSDImage, on screen: NSScreen) {
+    func show(level: Double, image: OSDImage, bounce: Bool = false, on screen: NSScreen) {
         guard !suppressed else { return }
         // macOS 26 draws the pre-Tahoe bottom-centre bezel for OSDUIHelper
         // callers while its own HUD is a capsule under the menu bar, so Crisp
         // draws that capsule itself there (#76). macOS 14 and 15 keep the helper.
         if #available(macOS 26.0, *) {
-            OSDBannerService.shared.show(level: level, image: image, on: screen)
+            OSDBannerService.shared.show(level: level, image: image, bounce: bounce, on: screen)
             return
         }
         guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
