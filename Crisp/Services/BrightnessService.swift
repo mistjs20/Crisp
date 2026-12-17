@@ -370,6 +370,7 @@ final class BrightnessService: @unchecked Sendable {
                         guard self.ddcOperationGeneration.isCurrentTopology(
                             readToken, for: displayID
                         ) else { return nil }
+                        self.lastAckedDDC[displayID] = (value: result.current, at: Date())
                         return self.ddcAvailableLock.withLock {
                             let firstRead = self.ddcAvailable[displayID] != true
                             self.ddcAvailable[displayID] = true
@@ -570,12 +571,18 @@ final class BrightnessService: @unchecked Sendable {
     private var ddcOperationGeneration = DDCOperationGeneration()
     /// Timestamp of the last DDC brightness write per display, used to pace writes.
     private var lastDDCWriteInstant: [CGDirectDisplayID: DispatchTime] = [:]
+    /// Last confirmed hardware DDC brightness per display; skips redundant identical
+    /// writes (e.g. stepping Combined past the notch while externals sit at 100%).
+    private var lastAckedDDC: [CGDirectDisplayID: (value: UInt16, at: Date)] = [:]
     private let ddcPumpLock = NSLock()
 
     /// Minimum spacing between DDC brightness writes to one display, per the
     /// DDC/CI spec (see docs/ddc-notes.md); caps cadence at ~20/sec so a fast
     /// slider drag can't flood the I2C bus.
     private let minDDCWriteInterval: TimeInterval = 0.05
+    /// Gentler pacing for displays behind DP->HDMI protocol bridges (e.g. USB-C docks).
+    private let bridgeDDCWriteInterval: TimeInterval = 0.15
+    private let ddcDedupWindow: TimeInterval = 30.0
 
     /// Below this percent, gamma dimming layers on top of the DDC write so
     /// the slider bottom reaches dark (see docs/brightness-notes.md).
@@ -605,6 +612,7 @@ final class BrightnessService: @unchecked Sendable {
             on ? hdrDimmedDisplays.insert(displayID).inserted : hdrDimmedDisplays.remove(displayID) != nil
         }
         if changed {
+            ddcPumpLock.withLock { _ = lastAckedDDC.removeValue(forKey: displayID) }
             Self.brightnessRouteChanged()
             Self.log.notice("display \(displayID, privacy: .public): HDR mode \(on ? "on, brightness routed to software gamma" : "off, brightness back on DDC", privacy: .public)")
         }
@@ -671,15 +679,18 @@ final class BrightnessService: @unchecked Sendable {
         let last = lastDDCWriteInstant[displayID]
         ddcPumpLock.unlock()
 
-        // Pace writes: if the previous write was under minDDCWriteInterval ago,
+        // Pace writes: if the previous write was under minInterval ago,
         // wait out the remainder before issuing the next one. Without this the
         // recursive pump fires writes back-to-back and floods the DDC/CI bus.
+        let minInterval = DDCService.shared.usesGentleDDC(for: displayID)
+            ? bridgeDDCWriteInterval
+            : minDDCWriteInterval
         if let last {
             let now = DispatchTime.now()
             let elapsed = now.uptimeNanoseconds >= last.uptimeNanoseconds
                 ? Double(now.uptimeNanoseconds - last.uptimeNanoseconds) / 1_000_000_000
-                : minDDCWriteInterval
-            let remaining = minDDCWriteInterval - elapsed
+                : minInterval
+            let remaining = minInterval - elapsed
             if remaining > 0 {
                 queue.asyncAfter(deadline: .now() + remaining) { [weak self] in
                     self?.pumpDDCWrite(for: displayID, topology: topology)
@@ -699,15 +710,28 @@ final class BrightnessService: @unchecked Sendable {
             ddcPumpLock.unlock()
             return
         }
-        lastDDCWriteInstant[displayID] = .now()
         let percent = target.percent
 
         // Denormalize percentage to display's native DDC range.
         // If max is unknown, default to 100 (safe for most monitors).
-        let knownMax: UInt16 = ddcAvailableLock.withLock {
-            ddcMaxBrightness[displayID] ?? 100
+        let (knownMax, ddcKnownAvailable): (UInt16, Bool) = ddcAvailableLock.withLock {
+            (ddcMaxBrightness[displayID] ?? 100, ddcAvailable[displayID] == true)
         }
         let ddcValue = UInt16((percent / 100.0) * Double(knownMax))
+
+        // Skip redundant identical writes while DDC is known healthy (e.g. stepping
+        // Combined past the notch while externals stay at 100%).
+        if ddcKnownAvailable,
+           let lastAck = lastAckedDDC[displayID],
+           lastAck.value == ddcValue,
+           Date().timeIntervalSince(lastAck.at) < ddcDedupWindow {
+            let hasMore = pendingDDCTarget[displayID] != nil
+            if !hasMore { ddcPumpActive.remove(displayID) }
+            ddcPumpLock.unlock()
+            if hasMore { pumpDDCWrite(for: displayID, topology: topology) }
+            return
+        }
+        lastDDCWriteInstant[displayID] = .now()
 
         DDCService.shared.writeAsync(
             displayID: displayID,
@@ -716,7 +740,7 @@ final class BrightnessService: @unchecked Sendable {
         ) { [weak self] success in
             guard let self else { return }
             if success {
-                self.ddcWriteSucceeded(target, for: displayID)
+                self.ddcWriteSucceeded(target, ddcValue: ddcValue, for: displayID)
             } else {
                 self.ddcWriteFailed(target, for: displayID)
             }
@@ -729,11 +753,16 @@ final class BrightnessService: @unchecked Sendable {
     /// The write landed: settle the software preview this target left behind
     /// (a stale gamma dim would stack on the hardware value) and hand the
     /// pump the next target.
-    private func ddcWriteSucceeded(_ target: PendingDDCTarget, for displayID: CGDirectDisplayID) {
+    private func ddcWriteSucceeded(
+        _ target: PendingDDCTarget,
+        ddcValue: UInt16,
+        for displayID: CGDirectDisplayID
+    ) {
         let settled: (firstSuccess: Bool, hasNewerTarget: Bool)? = ddcPumpLock.withLock {
             guard ddcOperationGeneration.isCurrentTopology(target.token, for: displayID) else {
                 return nil
             }
+            lastAckedDDC[displayID] = (value: ddcValue, at: Date())
             let firstSuccess = ddcAvailableLock.withLock { () -> Bool in
                 let was = ddcAvailable[displayID]
                 ddcAvailable[displayID] = true
@@ -779,6 +808,7 @@ final class BrightnessService: @unchecked Sendable {
             }
             let streak = (ddcFailStreak[displayID] ?? 0) + 1
             ddcFailStreak[displayID] = streak
+            lastAckedDDC.removeValue(forKey: displayID)
             guard streak >= 3 else { return (streak, nil) }
             ddcAvailableLock.withLock { ddcAvailable[displayID] = false }
             let latest = pendingDDCTarget.removeValue(forKey: displayID) ?? target
@@ -864,6 +894,13 @@ final class BrightnessService: @unchecked Sendable {
                     BrightnessBoostService.shared.syncOverlay(for: display)
                 }
             } else {
+                // DP->HDMI protocol bridges wedge under multi-frame fade bursts: glide the UI
+                // smoothly, but send a single final hardware write per step instead of streaming
+                // intermediate fade frames.
+                let gentleDDC = DDCService.shared.usesGentleDDC(for: displayID)
+                if gentleDDC, clamped <= 100 {
+                    writeDDCBrightnessCoalesced(percent: clamped, for: displayID)
+                }
                 // DDC path, routed through the coalescing writer so steps that
                 // outpace the I2C bus are dropped instead of queued.
                 anim.animate(from: fromBrightness, to: clamped,
@@ -871,7 +908,7 @@ final class BrightnessService: @unchecked Sendable {
                     guard let self, let display else { return }
                     display.brightness = value
                     // Above 100 the boost sync owns the transfer table (see setBrightness).
-                    if value <= 100 {
+                    if !gentleDDC, value <= 100 {
                         self.writeDDCBrightnessCoalesced(percent: value, for: displayID)
                     }
                     BrightnessBoostService.shared.syncOverlay(for: display)
@@ -918,6 +955,7 @@ final class BrightnessService: @unchecked Sendable {
                 ddcPumpActive.remove(displayID)
                 ddcFailStreak.removeValue(forKey: displayID)
                 lastDDCWriteInstant.removeValue(forKey: displayID)
+                lastAckedDDC.removeValue(forKey: displayID)
             }
             ddcAvailableLock.withLock {
                 for displayID in displayIDs {
@@ -964,9 +1002,11 @@ final class BrightnessService: @unchecked Sendable {
         }
         setSoftwareBrightness(f * 100.0, for: displayID)
     }
+}
 
-    // MARK: - Internal Display (IODisplayGetFloatParameter)
+// MARK: - Internal Display (IODisplayGetFloatParameter)
 
+extension BrightnessService {
     private static nonisolated(unsafe) let ioDisplayBrightnessKey = "brightness" as CFString
 
     /// The built-in's io_service_t via CGDisplayIOServicePort. Caller does NOT
@@ -1142,7 +1182,10 @@ extension BrightnessService {
         Self.log.notice("display \(display.displayID, privacy: .public): software brightness forced \(on ? "on" : "off", privacy: .public)")
         // Invalidate any in-flight coalesced DDC write so a stale hardware
         // write can't land after the route flip.
-        ddcPumpLock.withLock { _ = ddcOperationGeneration.nextRequest(for: display.displayID) }
+        ddcPumpLock.withLock {
+            _ = ddcOperationGeneration.nextRequest(for: display.displayID)
+            lastAckedDDC.removeValue(forKey: display.displayID)
+        }
         if on {
             // Apply the current level through gamma right away, so the panel
             // doesn't sit on the last hardware write the monitor ignored.

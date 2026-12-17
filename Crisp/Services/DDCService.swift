@@ -67,7 +67,15 @@ final class DDCService: ObservableObject, @unchecked Sendable {
     // MARK: - IOAVService Cache (ARM64 only)
 
 #if arch(arm64)
+    private struct AVServiceMap {
+        let services: [CGDirectDisplayID: IOAVService]
+        let bridges: [CGDirectDisplayID: Bool]
+        let ordered: [IOAVService]
+    }
+
     private var avServiceCache: [CGDirectDisplayID: IOAVService] = [:]
+    /// Displays paired to an `AppleCLCD2` node with `Transport = DP -> HDMI`. Under avServiceLock.
+    private var avServiceBridge: [CGDirectDisplayID: Bool] = [:]
     /// Caches a recent "no channel" miss so a slow/wedged display isn't re-probed on every
     /// op (issue #33). See docs/ddc-notes.md (the hold around enable and disable).
     /// Under avServiceLock.
@@ -101,8 +109,8 @@ final class DDCService: ObservableObject, @unchecked Sendable {
 
     /// Builds a display->AVService map by walking the IOService registry depth-first.
     /// See docs/ddc-notes.md (AVService pairing) for why and the matching order.
-    /// Returns the map plus the external AVServices in traversal order.
-    private func buildAVServiceMapByProximity() -> (map: [CGDirectDisplayID: IOAVService], ordered: [IOAVService]) {
+    /// Returns the map, DP->HDMI bridge flags, and external AVServices in traversal order.
+    private func buildAVServiceMapByProximity() -> AVServiceMap {
         var displayCount: UInt32 = 0
         CGGetOnlineDisplayList(0, nil, &displayCount)
         var displayIDs = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
@@ -110,7 +118,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         let externalIDs = (0..<Int(displayCount))
             .map { displayIDs[$0] }
             .filter { CGDisplayIsBuiltin($0) == 0 }
-        guard !externalIDs.isEmpty else { return ([:], []) }
+        guard !externalIDs.isEmpty else { return AVServiceMap(services: [:], bridges: [:], ordered: []) }
 
         // Depth-first walk of the entire IOService plane.
         let root = IORegistryGetRootEntry(kIOMainPortDefault)
@@ -120,12 +128,14 @@ final class DDCService: ObservableObject, @unchecked Sendable {
             root, kIOServicePlane,
             IOOptionBits(kIORegistryIterateRecursively),
             &iterator
-        ) == KERN_SUCCESS else { return ([:], []) }
+        ) == KERN_SUCCESS else { return AVServiceMap(services: [:], bridges: [:], ordered: []) }
         defer { IOObjectRelease(iterator) }
 
         var ordered: [IOAVService] = []
         var identities: [DDCServiceMatcher.Identity?] = []
+        var channelBridges: [Bool] = []
         var lastIdentity: DDCServiceMatcher.Identity? = nil
+        var lastIsBridge = false
 
         var entry = IOIteratorNext(iterator)
         while entry != IO_OBJECT_NULL {
@@ -136,6 +146,10 @@ final class DDCService: ObservableObject, @unchecked Sendable {
                let pa = da["ProductAttributes"] as? [String: Any],
                 let id = Self.displayIdentity(from: pa, location: ioRegistryPath(for: entry)) {
                 lastIdentity = id
+                let transport = IORegistryEntryCreateCFProperty(
+                    entry, "Transport" as CFString, kCFAllocatorDefault, 0
+                )?.takeRetainedValue() as? [String: Any]
+                lastIsBridge = DDCServiceMatcher.isDPToHDMIBridge(transport: transport)
             }
 
             // Enumerate channels only; probing here can block on some monitors for seconds.
@@ -148,6 +162,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
                    let avService = IOAVServiceCreateWithService(kCFAllocatorDefault, entry)?.takeRetainedValue() {
                     ordered.append(avService)
                     identities.append(lastIdentity)
+                    channelBridges.append(lastIsBridge)
                 }
             }
 
@@ -175,7 +190,11 @@ final class DDCService: ObservableObject, @unchecked Sendable {
                 let byIdentity = identities[index].map {
                     $0.vendor == display.identity.vendor && $0.product == display.identity.product
                 } ?? false
-                lines.append((false, "pairing: display \(display.id) (\(vendorProduct)) -> channel \(index) of \(ordered.count) by \(byIdentity ? "identity" : "traversal order")"))
+                let bridgeTag = channelBridges[index] ? " [DP->HDMI bridge: gentle DDC]" : ""
+                lines.append((
+                    false,
+                    "pairing: display \(display.id) (\(vendorProduct)) -> channel \(index) of \(ordered.count) by \(byIdentity ? "identity" : "traversal order")\(bridgeTag)"
+                ))
             } else {
                 lines.append((true, "pairing: display \(display.id) (\(vendorProduct)) -> no DDC channel (\(ordered.count) found)"))
             }
@@ -196,10 +215,12 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         }
 
         var map: [CGDirectDisplayID: IOAVService] = [:]
+        var bridgeMap: [CGDirectDisplayID: Bool] = [:]
         // Safe: each display ID is assigned exactly once, so Dictionary's iteration order
         // can't drop or overwrite an entry.
         for (displayID, serviceIndex) in result.byDisplayID {
             map[displayID] = ordered[serviceIndex]
+            bridgeMap[displayID] = channelBridges[serviceIndex]
         }
 
         // Warn only when the fallback had to guess among >1 indistinguishable displays.
@@ -208,7 +229,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
             : nil
         DispatchQueue.main.async { self.mappingWarning = warning }
 
-        return (map, ordered)
+        return AVServiceMap(services: map, bridges: bridgeMap, ordered: ordered)
     }
 
     private func ioRegistryPath(for entry: io_service_t) -> String? {
@@ -261,9 +282,9 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         avServiceLock.unlock()
 
         // Slow path: rebuild the channel map.
-        let (serviceMap, ordered) = buildAVServiceMapByProximity()
+        let built = buildAVServiceMapByProximity()
 
-        guard !ordered.isEmpty else {
+        guard !built.ordered.isEmpty else {
             avServiceLock.withLock { noChannelSince[displayID] = Date() }
             return nil
         }
@@ -273,9 +294,12 @@ final class DDCService: ObservableObject, @unchecked Sendable {
             avServiceLock.unlock()
             return nil
         }
-        allExternalAVServices = ordered
-        for (extID, avService) in serviceMap {
+        allExternalAVServices = built.ordered
+        for (extID, avService) in built.services {
             avServiceCache[extID] = avService
+        }
+        for (extID, isBridge) in built.bridges {
+            avServiceBridge[extID] = isBridge
         }
         let result = avServiceCache[displayID]
         noChannelSince[displayID] = result == nil ? Date() : nil
@@ -289,15 +313,22 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         avServiceLock.lock()
         avServiceTopology &+= 1
         avServiceCache.removeValue(forKey: displayID)
+        avServiceBridge.removeValue(forKey: displayID)
         avServiceLock.unlock()
     }
 
-    /// Each message goes out twice, 10 ms before each copy, as in MonitorControl, BetterDisplay
-    /// and m1ddc: some monitors act only on the second copy (docs/ddc-notes.md, PR #245).
-    private func arm64Send(_ avService: IOAVService, _ buf: inout [UInt8]) -> IOReturn {
+    /// Sends one DDC/CI frame over IOAVService. Direct displays send two copies 10 ms apart
+    /// (PR #245 / #269); DP->HDMI protocol bridges send a single copy so copy #2 cannot
+    /// collide with copy #1 inside the converter's I2C-over-AUX state machine.
+    private func arm64Send(
+        _ avService: IOAVService,
+        _ buf: inout [UInt8],
+        singleCopy: Bool = false
+    ) -> IOReturn {
+        let copies = singleCopy ? 1 : 2
         var ret = kIOReturnSuccess
-        for _ in 0..<2 {
-            Thread.sleep(forTimeInterval: 0.01)
+        for _ in 0..<copies {
+            Thread.sleep(forTimeInterval: singleCopy ? 0.015 : 0.01)
             ret = IOAVServiceWriteI2C(avService, 0x37, 0x51, &buf, UInt32(buf.count))
             // A deaf channel can take seconds per call, so a failed first copy ends it.
             guard ret == kIOReturnSuccess else { break }
@@ -313,6 +344,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
             Self.log.debug("write \(Self.hex(command), privacy: .public) display \(displayID, privacy: .public): no DDC channel")
             return false
         }
+        let gentle = usesGentleDDC(for: displayID)
 
         let valueHigh = UInt8((value >> 8) & 0xFF)
         let valueLow  = UInt8(value & 0xFF)
@@ -321,9 +353,13 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         for b in payload { checksum ^= b }
 
         var buf: [UInt8] = payload + [checksum]
-        let ret = arm64Send(avService, &buf)
+        let ret = arm64Send(avService, &buf, singleCopy: gentle)
         if ret != kIOReturnSuccess {
             Self.log.debug("write \(Self.hex(command), privacy: .public)=\(value, privacy: .public) display \(displayID, privacy: .public): I2C error \(String(format: "0x%08X", ret), privacy: .public)")
+        } else if gentle {
+            // Hold the DDC/CI post-write quiet window so back-to-back queue ops
+            // (e.g. a queued read) do not collide inside the DP->HDMI converter.
+            Thread.sleep(forTimeInterval: 0.05)
         }
         return ret == kIOReturnSuccess
     }
@@ -336,6 +372,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
             Self.log.debug("read \(Self.hex(command), privacy: .public) display \(displayID, privacy: .public): no DDC channel")
             return nil
         }
+        let gentle = usesGentleDDC(for: displayID)
         // Each failure gets its own log line (see docs/ddc-notes.md: unified log).
         func fail(_ reason: String) -> (current: UInt16, max: UInt16)? {
             Self.log.notice("read \(Self.hex(command), privacy: .public) display \(displayID, privacy: .public): \(reason, privacy: .public)")
@@ -347,7 +384,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         for b in requestPayload { requestChecksum ^= b }
         var requestBuf: [UInt8] = requestPayload + [requestChecksum]
 
-        let writeRet = arm64Send(avService, &requestBuf)
+        let writeRet = arm64Send(avService, &requestBuf, singleCopy: gentle)
         guard writeRet == kIOReturnSuccess else {
             return fail("request write I2C error \(String(format: "0x%08X", writeRet))")
         }
@@ -724,6 +761,17 @@ final class DDCService: ObservableObject, @unchecked Sendable {
 #endif
     }
 
+    /// True when the display sits behind a DP->HDMI protocol converter bridge
+    /// (`Transport: Upstream=DP, Downstream=HDMI`), which needs single-copy
+    /// DDC frames and gentler write pacing to avoid wedging its I2C-over-AUX FSM.
+    func usesGentleDDC(for displayID: CGDirectDisplayID) -> Bool {
+#if arch(arm64)
+        return avServiceLock.withLock { avServiceBridge[displayID] ?? false }
+#else
+        return false
+#endif
+    }
+
     /// Flushes every channel pairing and read quarantine so the next op re-walks and
     /// re-matches by identity. Called on any reconfiguration: see docs/ddc-notes.md
     /// (failure classes) for why a per-removed-ID cleanup isn't enough.
@@ -737,6 +785,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         avServiceLock.lock()
         avServiceTopology &+= 1
         avServiceCache.removeAll()
+        avServiceBridge.removeAll()
         noChannelSince.removeAll()
         allExternalAVServices.removeAll()
         lastPairingSummary = ""
@@ -772,6 +821,7 @@ final class DDCService: ObservableObject, @unchecked Sendable {
     ) {
         operationQueues.queue(for: displayID).async {
             for attempt in 0..<3 {
+                let start = DispatchTime.now()
                 if self.writeSynchronous(displayID: displayID, command: command, value: value) {
                     // Invalidate cached value so next read reflects the new setting.
                     self.cacheLock.lock()
@@ -781,7 +831,16 @@ final class DDCService: ObservableObject, @unchecked Sendable {
                     completion?(true)
                     return
                 }
-                if attempt < 2 { Thread.sleep(forTimeInterval: 0.05) }
+                // A 6-second I2C timeout (DeviceBusyTimeout / 0xE0114101) means the
+                // bus is wedged; pounding it with back-to-back retries only stalls
+                // the queue for 18+ seconds.
+                if Self.millisSince(start) >= Self.deafAttemptMs {
+                    Self.log.error("write \(Self.hex(command), privacy: .public)=\(value, privacy: .public) display \(displayID, privacy: .public): timed out, skipping remaining retries")
+                    completion?(false)
+                    return
+                }
+                let retryDelay = self.usesGentleDDC(for: displayID) ? 0.10 : 0.05
+                if attempt < 2 { Thread.sleep(forTimeInterval: retryDelay) }
             }
             Self.log.error("write \(Self.hex(command), privacy: .public)=\(value, privacy: .public) display \(displayID, privacy: .public): failed all 3 attempts")
             completion?(false)
@@ -822,9 +881,11 @@ final class DDCService: ObservableObject, @unchecked Sendable {
             completion(nil)
         }
     }
+}
 
-    // MARK: - Input select (#196)
+// MARK: - Input select & Batch VCP (#196)
 
+extension DDCService {
     /// The monitor's current input from a validated read, or nil. Never from the cache:
     /// the input changes outside Crisp (the monitor's OSD, the other computer).
     func readInput(displayID: CGDirectDisplayID) async -> UInt16? {

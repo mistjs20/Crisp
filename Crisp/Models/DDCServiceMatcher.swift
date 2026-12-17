@@ -82,4 +82,14 @@ enum DDCServiceMatcher {
 
         return Result(byDisplayID: serviceByDisplayID, ambiguous: ambiguous)
     }
+
+    /// True when IORegistry `AppleCLCD2.Transport` reports an active DisplayPort-to-HDMI
+    /// protocol converter (`Upstream == "DP"`, `Downstream == "HDMI"`), e.g. USB-C docks
+    /// and DP->HDMI adapters whose I2C-over-AUX bridge wedges under back-to-back DDC bursts.
+    static func isDPToHDMIBridge(transport: [String: Any]?) -> Bool {
+        guard let upstream = transport?["Upstream"] as? String,
+              let downstream = transport?["Downstream"] as? String else { return false }
+        return upstream.caseInsensitiveCompare("DP") == .orderedSame
+            && downstream.caseInsensitiveCompare("HDMI") == .orderedSame
+    }
 }

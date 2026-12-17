@@ -229,6 +229,25 @@ final class DDCServiceMatcherTests: XCTestCase {
         XCTAssertFalse(bothEmpty.ambiguous)
     }
 
+    // MARK: - DP-to-HDMI Bridge Detection
+
+    func testDetectsDPToHDMIProtocolBridgeTransport() {
+        XCTAssertTrue(DDCServiceMatcher.isDPToHDMIBridge(
+            transport: ["Upstream": "DP", "Downstream": "HDMI"]
+        ))
+        XCTAssertTrue(DDCServiceMatcher.isDPToHDMIBridge(
+            transport: ["Upstream": "dp", "Downstream": "hdmi"]
+        ))
+        XCTAssertFalse(DDCServiceMatcher.isDPToHDMIBridge(
+            transport: ["Upstream": "DP", "Downstream": "DP"]
+        ))
+        XCTAssertFalse(DDCServiceMatcher.isDPToHDMIBridge(
+            transport: ["Upstream": "HDMI", "Downstream": "HDMI"]
+        ))
+        XCTAssertFalse(DDCServiceMatcher.isDPToHDMIBridge(transport: nil))
+        XCTAssertFalse(DDCServiceMatcher.isDPToHDMIBridge(transport: [:]))
+    }
+
     // MARK: - Derived helpers
 
     /// Service indices no display claimed, recomputed from `Result`'s mapping.
