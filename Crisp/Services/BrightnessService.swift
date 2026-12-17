@@ -1264,13 +1264,13 @@ extension BrightnessService {
     // MARK: - Software Brightness (Gamma Table Fallback)
 
     /// Applies brightness via gamma table for displays where DDC is unavailable:
-    /// a linear ramp from 0 to `factor` (5% floor, never fully black), scaled
+    /// a linear ramp from 0 to `factor` (down to true 0.0 black at 0%), scaled
     /// past 1.0 above 100% for the external boost region. See
     /// docs/brightness-notes.md (gamma and software brightness). Delegates to
     /// GammaService when it has an active adjustment, so the two don't
     /// overwrite each other's transfer table.
     func setSoftwareBrightness(_ brightness: Double, for displayID: CGDirectDisplayID) {
-        let factor = max(0.05, brightness / 100.0)
+        let factor = max(0.0, brightness / 100.0)
         softwareBrightnessLock.withLock { softwareBrightnessFactors[displayID] = factor }
         saveSoftwareBrightness(factor: factor, for: displayID)
 
